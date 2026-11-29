@@ -1,0 +1,55 @@
+name: Observe Windows startup consoles
+on:
+  push:
+    branches: [ci/windows-console-diagnostics]
+    paths:
+      - .github/workflows/windows-console-diagnostics.yml
+      - desktop/scripts/console-diagnostics/**
+permissions:
+  actions: read
+  contents: read
+jobs:
+  observe:
+    if: github.repository == 'sunjh2222/LazyMind' && github.ref == 'refs/heads/ci/windows-console-diagnostics'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: sunjh2222/LazyMind
+          run-id: '46113424979'
+          artifact-ids: '15250574731'
+          path: validation/a
+      - name: Validate and install original A in the disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a disposable GitHub-hosted Windows runner' }
+          $directory = Join-Path $PWD 'validation/a/releases/windows-amd64-0.5.401'
+          $record = Get-Content -LiteralPath (Join-Path $directory 'release.json') -Raw | ConvertFrom-Json
+          $installer = Get-Item -LiteralPath (Join-Path $directory 'package.exe')
+          if ($record.config.releaseId -cne 'windows-amd64-0.5.401' -or
+              $record.config.trustDomain -cne 'windows-policy-validation-v1' -or
+              $installer.Length -ne $record.release.package.size -or
+              (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $record.release.package.sha256) {
+            throw 'Expected original validation A package'
+          }
+          $installRoot = Join-Path $env:LOCALAPPDATA 'Programs/LazyMind'
+          if (Test-Path -LiteralPath $installRoot) { throw 'Refusing to use an existing installation' }
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList '/S --full-install' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer exit code $( $install.ExitCode )" }
+      - name: Observe public A startup and console positive control
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs/LazyMind/LazyMind.exe'
+          ./desktop/scripts/console-diagnostics/ConsoleDiagnostics.ps1 -Executable $exe -Report (Join-Path $env:RUNNER_TEMP 'windows-console-diagnostics.json')
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-console-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-console-diagnostics.json
+          if-no-files-found: warn
