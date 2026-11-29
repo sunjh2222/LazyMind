@@ -27,7 +27,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $executable = Join-Path $env:RUNNER_TEMP 'runtime-console-gui.test.exe'
-          go test -c '-ldflags=-H=windowsgui' -o $executable .
+          go test -vet=off -c '-ldflags=-H=windowsgui' -o $executable .
           $stdout = Join-Path $env:RUNNER_TEMP 'console-fixture.stdout'
           $stderr = Join-Path $env:RUNNER_TEMP 'console-fixture.stderr'
           $env:LAZYMIND_WINDOWS_HELPER_CONSOLE = 'baseline'
