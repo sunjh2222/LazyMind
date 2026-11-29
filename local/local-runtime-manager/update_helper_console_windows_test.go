@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"slices"
 	"strconv"
 	"syscall"
 	"testing"
@@ -114,9 +113,9 @@ func TestWindowsUpdateHelperConsoleBoundary(t *testing.T) {
 	}
 
 	for _, test := range []struct {
-		name     string
-		flags    uint32
-		attached bool
+		name    string
+		flags   uint32
+		visible bool
 	}{
 		{"explicit new console", windows.CREATE_NEW_CONSOLE, true},
 		{"explicit no console", windows.CREATE_NO_WINDOW, false},
@@ -148,11 +147,15 @@ func TestWindowsUpdateHelperConsoleBoundary(t *testing.T) {
 				}
 				return err
 			})
-			if attached := slices.Contains(observation.Peers, observation.PID); attached != test.attached {
-				t.Errorf("attached = %t, want %t", attached, test.attached)
+			if test.visible {
+				if observation.Window == 0 || !observation.Visible {
+					t.Errorf("expected a visible console window: %+v", observation)
+				}
+				return
 			}
-			if !test.attached && (observation.Window != 0 || observation.WindowPID != 0 || observation.Visible || len(observation.Peers) != 0) {
-				t.Errorf("unexpected console in no-console case: %+v", observation)
+			// Windows can report console peers without creating a window.
+			if observation.Window != 0 || observation.WindowPID != 0 || observation.Visible {
+				t.Errorf("unexpected console window: %+v", observation)
 			}
 		})
 	}

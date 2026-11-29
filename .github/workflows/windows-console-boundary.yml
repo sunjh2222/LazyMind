@@ -30,7 +30,7 @@ jobs:
           go test -vet=off -c '-ldflags=-H=windowsgui' -o $executable .
           $stdout = Join-Path $env:RUNNER_TEMP 'console-fixture.stdout'
           $stderr = Join-Path $env:RUNNER_TEMP 'console-fixture.stderr'
-          $env:LAZYMIND_WINDOWS_HELPER_CONSOLE = 'baseline'
+          $env:LAZYMIND_WINDOWS_HELPER_CONSOLE = 'fixed'
           $probe = Start-Process -FilePath $executable -ArgumentList '-test.v','-test.run=^TestWindowsUpdateHelperConsoleBoundary$' `
             -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
           Get-Content $stdout
