@@ -3,7 +3,9 @@ name: Validate Windows A to B
 on:
   push:
     branches: [ci/windows-update-validation-v2]
-    paths: [.github/workflows/windows-validation-v2.yml]
+    paths:
+      - .github/workflows/windows-validation-v2.yml
+      - desktop/electron/patches/app-builder-lib@24.13.3.patch
 
 concurrency:
   group: windows-policy-validation-v2
@@ -130,6 +132,26 @@ jobs:
           if (-not $env:WINDOWS_POLICY_UPDATE_PRIVATE_KEY -or -not $env:VALIDATION_KEY_ID) { throw 'Missing the isolated Windows test signer' }
           node desktop/scripts/windows-policy-release.mjs --app-root "$env:APP_ROOT" --key-id "$env:VALIDATION_KEY_ID"
 
+      - name: Confirm the resolved installer template includes the per-user Windows fix
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import { createRequire } from 'node:module';
+          import { readFileSync } from 'node:fs';
+          import { dirname, join, resolve } from 'node:path';
+
+          const project = createRequire(resolve('desktop/electron/package.json'));
+          const builder = createRequire(project.resolve('electron-builder/package.json'));
+          const manifest = builder.resolve('app-builder-lib/package.json');
+          const version = JSON.parse(readFileSync(manifest, 'utf8')).version;
+          const template = readFileSync(join(dirname(manifest), 'templates/nsis/multiUser.nsh'), 'utf8');
+          const guard = /\$\{IfNot\} \$\{AtLeastWin8\}([\s\S]*?)\$\{EndIf\}/.exec(template)?.[1];
+          if (version !== '24.13.3' || !guard?.includes('SHGetKnownFolderPath') || !guard.includes('System::Store L')) {
+            throw new Error('Expected the fixed per-user installer template in app-builder-lib 24.13.3');
+          }
+          console.log(`Verified the per-user installer template in app-builder-lib ${version}.`);
+          '@ | node --input-type=module -
+
       - name: Pack sealed NSIS installer and record checksums
         env:
           APP_ROOT: ${{ steps.stage.outputs.app_root }}
@@ -229,6 +251,16 @@ jobs:
           name: windows-validation-format
           path: validation/format-evidence.json
           if-no-files-found: error
+      - name: Capture installer crash and installation state
+        if: failure()
+        shell: pwsh
+        run: ./desktop/scripts/read-windows-installer-failure.ps1 -OutputPath validation/format-failure/installer-failure.json
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: windows-validation-format-failure
+          path: validation/format-failure/
+          if-no-files-found: warn
 
   publish:
     needs: format
