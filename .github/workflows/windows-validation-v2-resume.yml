@@ -1,0 +1,300 @@
+name: Resume Windows A to B validation
+
+on:
+  push:
+    branches: [ci/windows-update-validation-v2]
+    paths: [.github/workflows/windows-validation-v2-resume.yml]
+
+concurrency:
+  group: windows-policy-validation-v2
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  VALIDATION_BASE_URL: https://modelscope.cn/datasets/sunjh2222/lazymind-updates/resolve/master/updates/windows-policy-validation/v2/
+
+  BUILD_RUN: '46217169465'
+  BUILD_SHA: 795506c3feebd9cc6be5918c58a807d80ccd24e8
+  A_ARTIFACT: '15292818004'
+  B_ARTIFACT: '15292872486'
+  A_DIGEST: sha256:760c068865b79c3650722ce1ed153f1ca7e7b52ba6f52a8e33b392bd328137b8
+  B_DIGEST: sha256:7dc65f407102c80e69ad5f1701345e5fff4ac30edcf908ff9dcb5bfcc146e9e8
+
+jobs:
+  format:
+    if: github.repository == 'sunjh2222/LazyMind' && github.ref == 'refs/heads/ci/windows-update-validation-v2'
+    name: Verify the original index format on Windows
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify the original successful packaging jobs and sealed artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          branch=ci/windows-update-validation-v2
+          run_info="$(gh api "repos/$BUILD_REPO/actions/runs/$BUILD_RUN/attempts/1" --jq '[.head_repository.full_name, .head_branch, .head_sha, .run_attempt, .status] | @tsv')"
+          [[ "$run_info" == "$(printf '%s\t%s\t%s\t1\tcompleted' "$BUILD_REPO" "$branch" "$BUILD_SHA")" ]]
+          check_build() {
+            local job_info artifact_info
+            job_info="$(gh api "repos/$BUILD_REPO/actions/jobs/$1" --jq '[.run_id, .name, .conclusion] | @tsv')"
+            [[ "$job_info" == "$(printf '%s\tPackage Windows %s\tsuccess' "$BUILD_RUN" "$3")" ]]
+            artifact_info="$(gh api "repos/$BUILD_REPO/actions/artifacts/$2" --jq '[.id, .name, .expired, .digest, .workflow_run.id, .workflow_run.head_sha] | @tsv')"
+            [[ "$artifact_info" == "$(printf '%s\twindows-validation-%s\tfalse\t%s\t%s\t%s' "$2" "$3" "$4" "$BUILD_RUN" "$BUILD_SHA")" ]]
+          }
+          check_build 141203789982 "$A_ARTIFACT" 0.5.403 "$A_DIGEST"
+          check_build 141203789666 "$B_ARTIFACT" 0.5.404 "$B_DIGEST"
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.BUILD_RUN }}
+          artifact-ids: ${{ env.A_ARTIFACT }}
+          merge-multiple: true
+          path: validation/a
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.BUILD_RUN }}
+          artifact-ids: ${{ env.B_ARTIFACT }}
+          merge-multiple: true
+          path: validation/b
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.31'
+          enable-cache: false
+      - name: Confirm B reads the unchanged index produced by A
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-project --python 3.11 python desktop/scripts/verify-update-format.py \
+            --source validation/a/releases/windows-amd64-0.5.403 \
+            --target validation/b/releases/windows-amd64-0.5.404 \
+            --source-components-dir validation/a/python-components --target-components-dir validation/b/python-components \
+            --output validation/format-evidence.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-validation-format
+          path: validation/format-evidence.json
+          if-no-files-found: error
+      - name: Capture installer crash and installation state
+        if: failure()
+        shell: pwsh
+        run: ./desktop/scripts/read-windows-installer-failure.ps1 -OutputPath validation/format-failure/installer-failure.json
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: windows-validation-format-failure
+          path: validation/format-failure/
+          if-no-files-found: warn
+
+  clean-b:
+    needs: format
+    if: failure() && needs.format.result == 'failure' && github.repository == 'sunjh2222/LazyMind' && github.ref == 'refs/heads/ci/windows-update-validation-v2'
+    name: Diagnose installation of B in a fresh Windows runner
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.BUILD_RUN }}
+          artifact-ids: ${{ env.B_ARTIFACT }}
+          merge-multiple: true
+          path: validation/b
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.31'
+          enable-cache: false
+      - name: Install the same sealed B without a preceding A installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-project --python 3.11 python - <<'PY'
+          import os
+          from pathlib import Path
+          import runpy
+          import tempfile
+
+          probe = runpy.run_path('desktop/scripts/verify-update-format.py')
+          path = Path('validation/b/releases/windows-amd64-0.5.404')
+          record, package, catalog, _ = probe['release_inputs'](path, False)
+          with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as scratch:
+              with probe['materialized_app'](package.resolve(), record['release'], Path(scratch) / 'target-app', False, mode='windows-policy') as resources:
+                  probe['verify_runtime'](resources, record, catalog)
+          PY
+      - name: Capture installer crash on the fresh runner
+        if: failure()
+        shell: pwsh
+        run: ./desktop/scripts/read-windows-installer-failure.ps1 -OutputPath validation/clean-b-failure/installer-failure.json
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: windows-validation-clean-b-failure
+          path: validation/clean-b-failure/
+          if-no-files-found: warn
+
+  publish:
+    needs: format
+    name: Sign and publish the second Windows test round
+    runs-on: ubuntu-latest
+    environment: desktop_updates_test
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.BUILD_RUN }}
+          artifact-ids: ${{ env.A_ARTIFACT }}
+          merge-multiple: true
+          path: validation/a
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.BUILD_RUN }}
+          artifact-ids: ${{ env.B_ARTIFACT }}
+          merge-multiple: true
+          path: validation/b
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-validation-format
+          path: validation
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.5'
+          cache-dependency-path: local/local-runtime-manager/go.sum
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.31'
+          enable-cache: false
+      - name: Build the policy verifier and bind the signed artifacts
+        run: |
+          set -euo pipefail
+          go -C local/local-runtime-manager build -o "$RUNNER_TEMP/update-publisher" ./cmd/update-publisher
+          uv run --no-project --python 3.11 python desktop/scripts/publish-windows-package-validation.py prepare \
+            --artifacts validation --evidence validation/format-evidence.json \
+            --validator "$RUNNER_TEMP/update-publisher" --output "$RUNNER_TEMP/validation-plan"
+      - name: Sign and verify the A to B test policy
+        env:
+          UPDATE_PRIVATE_KEY: ${{ secrets.WINDOWS_TEST_UPDATE_POLICY_PRIVATE_KEY }}
+          UPDATE_KEY_ID: ${{ vars.LAZYMIND_WINDOWS_TEST_UPDATE_POLICY_KEY_ID }}
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/validation-plan"
+          if [[ -f "$plan/published-policy.json" ]]; then
+            cp "$plan/published-policy.json" "$plan/policy.json"
+            cp "$plan/config.json" "$plan/policy-config.json"
+          else
+            : "${UPDATE_PRIVATE_KEY:?Missing isolated policy signing key}"
+            : "${UPDATE_KEY_ID:?Missing isolated policy signing key ID}"
+            umask 077
+            key_file="$(mktemp "$RUNNER_TEMP/windows-test-key.XXXXXX")"
+            trap 'rm -f "$key_file"' EXIT
+            printf '%s' "$UPDATE_PRIVATE_KEY" > "$key_file"
+            "$RUNNER_TEMP/update-publisher" sign --records validation --plan "$plan/plan.json" \
+              --key-id "$UPDATE_KEY_ID" --key-file "$key_file" --output "$plan/policy.json" --config-output "$plan/policy-config.json"
+          fi
+          "$RUNNER_TEMP/update-publisher" verify --envelope "$plan/policy.json" --config "$plan/policy-config.json" >/dev/null
+      - name: Publish and verify components, releases and then the policy
+        env:
+          MODELSCOPE_API_TOKEN: ${{ secrets.MODELSCOPE_UPDATE_TOKEN }}
+        run: |
+          set -euo pipefail
+          for asset in components releases; do
+            uv run --no-project --python 3.11 --with modelscope-hub==0.4.6 python desktop/scripts/publish-windows-package-validation.py "publish-${asset}" \
+              --artifacts validation --output "$RUNNER_TEMP/validation-plan" --validator "$RUNNER_TEMP/update-publisher"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-validation-policy
+          path: ${{ runner.temp }}/validation-plan/policy.json
+          if-no-files-found: error
+
+  upgrade:
+    needs: publish
+    name: Upgrade installed A through the Windows Desktop UI bridge
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.BUILD_RUN }}
+          artifact-ids: ${{ env.A_ARTIFACT }}
+          merge-multiple: true
+          path: validation/a
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.BUILD_RUN }}
+          artifact-ids: ${{ env.B_ARTIFACT }}
+          merge-multiple: true
+          path: validation/b
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.31'
+          enable-cache: false
+      - name: Check update, install B and verify the original data after restart
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Path 'validation/upgrade-evidence' -Force | Out-Null
+          $app = Join-Path $env:LOCALAPPDATA 'Programs/LazyMind/LazyMind.exe'
+          $smokeArgs = @('desktop/scripts/smoke-published-upgrade.py', '--source', 'validation/a/releases/windows-amd64-0.5.403',
+            '--target', 'validation/b/releases/windows-amd64-0.5.404', '--app', $app,
+            '--report', 'validation/upgrade-evidence/upgrade.json', '--policy-url', ($env:VALIDATION_BASE_URL + 'policy.json'),
+            '--signer', 'WINDOWS_POLICY_VALIDATION', '--selected', 'rag,cluster')
+          uv run --no-project --python 3.11 --with websockets==15.0.1 python @smokeArgs --provision-only
+          uv run --no-project --python 3.11 --with websockets==15.0.1 python @smokeArgs
+          $statePath = Join-Path $env:LOCALAPPDATA 'LazyMind/state/runtime-state.json'
+          $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+          $desktopHomepage = Invoke-WebRequest -Uri "http://127.0.0.1:$($state.config.frontendPort)/agent/chat/home" -TimeoutSec 30
+          if ($desktopHomepage.StatusCode -ne 200 -or $desktopHomepage.Content -notmatch '<html') { throw 'Upgraded desktop home did not serve HTML' }
+      - name: Preserve the transaction and service status if upgrade fails
+        if: failure()
+        shell: pwsh
+        run: |
+          $evidence = New-Item -ItemType Directory -Path 'validation/upgrade-evidence' -Force
+          $active = Join-Path $env:LOCALAPPDATA 'LazyMindUpdater/native-v2/active.json'
+          if (Test-Path -LiteralPath $active) { Copy-Item -LiteralPath $active -Destination $evidence.FullName }
+          $state = Join-Path $env:LOCALAPPDATA 'LazyMind/state/runtime-state.json'
+          if (Test-Path -LiteralPath $state) {
+            Get-Content -LiteralPath $state -Raw | ConvertFrom-Json |
+              Select-Object overallStatus, profile, services, processCompose, diagnostic, updatedAt | ConvertTo-Json -Depth 20 |
+              Set-Content -LiteralPath (Join-Path $evidence.FullName 'runtime-status.json') -Encoding utf8
+          }
+          $composeLog = Join-Path $env:LOCALAPPDATA 'LazyMind/logs/process-compose.log'
+          if (Test-Path -LiteralPath $composeLog) {
+            Get-Content -LiteralPath $composeLog -Tail 400 |
+              Select-String -Pattern 'update_bootstrap_invalid|data_unknown|update_ready_timeout|waiting.*19080|exited with code' |
+              ForEach-Object { $_.Line } | Set-Content -LiteralPath (Join-Path $evidence.FullName 'startup-errors.log') -Encoding utf8
+          }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-validation-upgrade-evidence
+          path: validation/upgrade-evidence/
+          if-no-files-found: warn
