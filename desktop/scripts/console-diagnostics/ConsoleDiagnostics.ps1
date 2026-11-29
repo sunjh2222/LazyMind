@@ -87,8 +87,8 @@ try {
     $probeHostInTree = [bool]($controlWindows | Where-Object { $_.Visible -and $controlTree.Contains([int]$_.Pid) })
     $reportData.probe = @{ pid = $control; processEvents = $controlProcess; windowEvents = $controlWindows; hostInTree = $probeHostInTree }
     $controlRoot = @($controlProcess | Where-Object pid -eq $control)
-    if (-not ($controlRoot | Where-Object event -eq start) -or -not ($controlRoot | Where-Object event -eq stop) -or
-        -not ($controlWindows | Where-Object Visible)) {
+    if (-not ($controlRoot | Where-Object event -eq start) -or -not ($controlWindows | Where-Object Visible) -or
+        -not ($controlWindows | Where-Object Event -in 'hide', 'destroy')) {
         throw 'The explicit visible-console control was not fully captured'
     }
 
@@ -102,7 +102,7 @@ try {
     $owned = Get-ProcessTree $rootApp.Id $appTrace
     $windows = @([ConsoleEvents]::Snapshot() | Where-Object {
         -not $_.Probe -and [datetimeoffset]$_.TimeUtc -ge $appStartedUtc -and
-        ($owned.Contains([int]$_.Pid) -or ($_.InstalledPathInTitle -and
+        ($owned.Contains([int]$_.Pid) -or $owned.Contains([int]$_.ClientPid) -or ($_.InstalledPathInTitle -and
             $_.Class -in 'ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS'))
     })
     $associatedHosts = [System.Collections.Generic.HashSet[int]]::new()
@@ -117,7 +117,12 @@ try {
     $reportData.processEvents = @($appTrace | Where-Object { $owned.Contains($_.pid) -or $associatedHosts.Contains($_.pid) } |
         Select-Object *, @{Name = 'parentProcess'; Expression = { $names[$_.parentPid] }})
     $reportData.windowEvents = @($windows | Select-Object *,
-        @{Name = 'attribution'; Expression = { if ($owned.Contains([int]$_.Pid)) { 'process-tree' } else { 'installed-path-in-console-title' } }},
+        @{Name = 'attribution'; Expression = {
+            if ($owned.Contains([int]$_.ClientPid)) { 'console-client' }
+            elseif ($owned.Contains([int]$_.Pid)) { 'process-tree' }
+            else { 'installed-path-in-console-title' }
+        }},
+        @{Name = 'clientProcess'; Expression = { $names[[int]$_.ClientPid] }},
         @{Name = 'process'; Expression = { $names[[int]$_.Pid] }},
         @{Name = 'parentPid'; Expression = { $parents[[int]$_.Pid] }},
         @{Name = 'parentProcess'; Expression = { if ($parents.ContainsKey([int]$_.Pid)) { $names[$parents[[int]$_.Pid]] } }})

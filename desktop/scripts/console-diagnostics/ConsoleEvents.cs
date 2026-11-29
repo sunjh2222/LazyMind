@@ -11,6 +11,7 @@ public sealed class ConsoleWindowEvent
     public string Window { get; set; }
     public string Event { get; set; }
     public uint Pid { get; set; }
+    public uint ClientPid { get; set; }
     public string Class { get; set; }
     public bool Visible { get; set; }
     public bool Probe { get; set; }
@@ -22,6 +23,7 @@ public static class ConsoleEvents
     private const string Marker = "LazyMindConsoleCaptureProbe";
     private const uint CreateNewConsole = 0x10;
     private const uint ObjectDestroy = 0x8001, ObjectShow = 0x8002, ObjectHide = 0x8003, ObjectNameChange = 0x800C;
+    private const uint ConsoleStart = 0x4006, ConsoleEnd = 0x4007;
     private const uint WindowQuit = 0x12;
     private static readonly ConcurrentQueue<ConsoleWindowEvent> Events = new ConcurrentQueue<ConsoleWindowEvent>();
     private static readonly ConcurrentDictionary<IntPtr, ConsoleWindowEvent> Known = new ConcurrentDictionary<IntPtr, ConsoleWindowEvent>();
@@ -90,24 +92,27 @@ public static class ConsoleEvents
         PeekMessage(out message, IntPtr.Zero, 0, 0, 0);
         IntPtr life = SetWinEventHook(ObjectDestroy, ObjectHide, IntPtr.Zero, Callback, 0, 0, 2);
         IntPtr names = SetWinEventHook(ObjectNameChange, ObjectNameChange, IntPtr.Zero, Callback, 0, 0, 2);
-        hooked = life != IntPtr.Zero && names != IntPtr.Zero;
+        IntPtr consoles = SetWinEventHook(ConsoleStart, ConsoleEnd, IntPtr.Zero, Callback, 0, 0, 2);
+        hooked = life != IntPtr.Zero && names != IntPtr.Zero && consoles != IntPtr.Zero;
         Ready.Set();
         if (hooked) {
             while (GetMessage(out message, IntPtr.Zero, 0, 0) > 0) DispatchMessage(ref message);
         }
         if (life != IntPtr.Zero) UnhookWinEvent(life);
         if (names != IntPtr.Zero) UnhookWinEvent(names);
+        if (consoles != IntPtr.Zero) UnhookWinEvent(consoles);
     }
 
     private static void Record(IntPtr hook, uint kind, IntPtr window, int objectId, int childId, uint eventThread, uint eventTime)
     {
-        if (window == IntPtr.Zero || objectId != 0 || childId != 0) return;
+        bool consoleEvent = kind == ConsoleStart || kind == ConsoleEnd;
+        if (window == IntPtr.Zero || (!consoleEvent && (objectId != 0 || childId != 0))) return;
         ConsoleWindowEvent known;
         Known.TryGetValue(window, out known);
         uint pid;
         GetWindowThreadProcessId(window, out pid);
         if (pid == 0 && known == null) return;
-        if (kind != ObjectDestroy && GetAncestor(window, 2) != window) return;
+        if (!consoleEvent && kind != ObjectDestroy && GetAncestor(window, 2) != window) return;
 
         var name = new StringBuilder(256);
         var title = new StringBuilder(512);
@@ -119,12 +124,12 @@ public static class ConsoleEvents
         bool installedPath = (!String.IsNullOrEmpty(InstalledPathPrefix) && currentTitle.IndexOf(InstalledPathPrefix, StringComparison.OrdinalIgnoreCase) >= 0)
             || (known != null && known.InstalledPathInTitle);
         if (kind == ObjectNameChange && (!visible || (!probe && !installedPath))) return;
-        uint ageMs = unchecked((uint)Environment.TickCount - eventTime);
         var item = new ConsoleWindowEvent {
-            TimeUtc = DateTime.UtcNow.AddMilliseconds(-ageMs).ToString("o"),
+            TimeUtc = DateTime.UtcNow.ToString("o"),
             Window = window.ToInt64().ToString("x"),
-            Event = kind == ObjectShow ? "show" : kind == ObjectNameChange ? "name-change" : kind == ObjectHide ? "hide" : "destroy",
+            Event = kind == ConsoleStart ? "console-start" : kind == ConsoleEnd ? "console-end" : kind == ObjectShow ? "show" : kind == ObjectNameChange ? "name-change" : kind == ObjectHide ? "hide" : "destroy",
             Pid = pid != 0 ? pid : known.Pid,
+            ClientPid = consoleEvent ? unchecked((uint)objectId) : 0,
             Class = name.Length != 0 ? name.ToString() : known == null ? "" : known.Class,
             Visible = visible,
             Probe = probe,
