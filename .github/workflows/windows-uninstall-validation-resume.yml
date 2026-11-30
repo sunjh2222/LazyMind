@@ -1,0 +1,175 @@
+name: Resume Windows uninstall validation
+
+on:
+  push:
+    branches: [ci/windows-uninstall-validation]
+    paths: [.github/workflows/windows-uninstall-validation-resume.yml]
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  V3_RUN: '46338251308'
+  V3_SHA: 2fe74609e221a3fc2e47e1f753d61ff768f168cf
+  V2_RUN: '46220243768'
+  V2_SHA: a7ab7cf05beae8d1aafdf91053a2193c52e8e32a
+
+jobs:
+  uninstall:
+    if: github.repository == 'sunjh2222/LazyMind' && github.ref == 'refs/heads/ci/windows-uninstall-validation'
+    name: Recheck automatic, retain and clear uninstall paths
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify the exact signed build and publication sources
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          check_job() {
+            local actual expected
+            actual="$(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$1" --jq '[.run_id, .conclusion, .name] | @tsv')"
+            expected="$(printf '%s\tsuccess\t%s' "$2" "$3")"
+            [[ "$actual" == "$expected" ]]
+          }
+          check_artifact() {
+            local actual expected
+            actual="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$1" --jq '[.id, .name, .expired, .workflow_run.id, .workflow_run.head_branch, .workflow_run.head_sha, .digest] | @tsv')"
+            expected="$(printf '%s\t%s\tfalse\t%s\t%s\t%s\tsha256:%s' "$1" "$2" "$3" "$4" "$5" "$6")"
+            [[ "$actual" == "$expected" ]]
+          }
+
+          check_job 141583507352 "$V3_RUN" "Package Windows 0.5.405"
+          check_job 141583507606 "$V3_RUN" "Package Windows 0.5.406"
+          check_job 141591143944 "$V3_RUN" "Sign and publish the Windows uninstall test round"
+          check_job 141213075870 "$V2_RUN" "Package Windows 0.5.403"
+          check_job 141218864580 "$V2_RUN" "Sign and publish the second Windows test round"
+          check_artifact 15342125571 windows-validation-0.5.405 "$V3_RUN" ci/windows-uninstall-validation "$V3_SHA" 1ede0982e16201cb37d5cb44c3b0c9aeebe324dc48904a8b8e25a3c44b057ac1
+          check_artifact 15341721066 windows-validation-0.5.406 "$V3_RUN" ci/windows-uninstall-validation "$V3_SHA" 3286a353ea42e8293bf2b994940ddbd7b843a2ce4c7f1db30e1712bdac39d030
+          check_artifact 15341873028 windows-validation-policy "$V3_RUN" ci/windows-uninstall-validation "$V3_SHA" 377ca8c7c8fc4282d13fe833c3842f98f76bde86a2fd7ad1b280d3de19c98ead
+          check_artifact 15294246600 windows-validation-0.5.403 "$V2_RUN" ci/windows-update-validation-v2 "$V2_SHA" 6860e86a8aa62ddb7717623427302b42f1f27bb35bbdad87d70624977242f71d
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.V3_RUN }}
+          artifact-ids: '15342125571'
+          merge-multiple: true
+          path: validation/a
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.V3_RUN }}
+          artifact-ids: '15341721066'
+          merge-multiple: true
+          path: validation/b
+      - name: Download the signed fresh-install control from the earlier trust domain
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.V2_RUN }}
+          artifact-ids: '15294246600'
+          merge-multiple: true
+          path: validation/fresh
+      - name: Verify the pinned v2 fresh-install control
+        shell: pwsh
+        run: |
+          $record = Get-Content -Raw -LiteralPath 'validation/fresh/releases/windows-amd64-0.5.403/release.json' | ConvertFrom-Json
+          if ($record.config.releaseId -cne 'windows-amd64-0.5.403' -or
+              $record.config.trustDomain -cne 'windows-policy-validation-v2' -or
+              $record.release.package.sha256 -cne '7c1b83cfc5d4592152ea443faf72341b8ce7837506b7457733a4cfc84957c7f6' -or
+              $record.release.installedManifest.sha256 -cne '1a44759400376bf403b86394b5545c47bda3db4dd39f4654ff838cb4954bf56c') {
+            throw 'The separate v2 control does not match the exact signed 0.5.403 build'
+          }
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.31'
+          enable-cache: false
+      - name: Exercise the actual NSIS and installed product entry points
+        id: exercise
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p validation/uninstall-evidence
+          uv run --no-project --python 3.11 --with websockets==15.0.1 python desktop/scripts/windows-uninstall-update-smoke.py \
+            --source validation/a/releases/windows-amd64-0.5.405 \
+            --target validation/b/releases/windows-amd64-0.5.406 \
+            --fresh validation/fresh/releases/windows-amd64-0.5.403 \
+            --maintenance-helper validation/b/lazymind-installer-maintenance.exe \
+            --report validation/uninstall-evidence/report.json
+      - name: Capture a redacted summary of the active transaction on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          $evidence = New-Item -ItemType Directory -Path 'validation/uninstall-evidence' -Force
+          $active = Join-Path $env:LOCALAPPDATA 'LazyMindUpdater/native-v2/active.json'
+          $summary = [ordered]@{ present = (Test-Path -LiteralPath $active -PathType Leaf) }
+          if ($summary.present) {
+            $summary.sha256 = (Get-FileHash -LiteralPath $active -Algorithm SHA256).Hash.ToLowerInvariant()
+            try {
+              $record = Get-Content -Raw -LiteralPath $active | ConvertFrom-Json -ErrorAction Stop
+              $summary.transactionId = $record.transactionId
+              $summary.phase = $record.phase
+              $summary.sourceReleaseId = $record.sourceReleaseId
+              $summary.targetReleaseId = $record.targetReleaseId
+              $summary.windowsInstallVerified = $record.windowsInstallVerified
+            } catch { $summary.parseFailed = $true }
+          }
+          $summary | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence.FullName 'active-summary.json') -Encoding utf8
+      - name: Capture redacted runtime and component status on failure
+        if: failure() && steps.exercise.outcome == 'failure'
+        continue-on-error: true
+        shell: bash
+        run: |
+          uv run --no-project --python 3.11 python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import runpy
+
+          runtime = Path(os.environ['LOCALAPPDATA']) / 'LazyMind'
+          state_path = runtime / 'state/runtime-state.json'
+          summary = {'runtimeStatePresent': state_path.is_file(), 'expectedComponents': []}
+
+          def field(value, pattern):
+              return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
+
+          try:
+              state = json.loads(state_path.read_bytes())
+              cfg = state['config']
+              summary.update(
+                  overallStatus=field(state.get('overallStatus'), r'[a-z_]{1,24}'),
+                  profile=field(state.get('profile'), r'[a-z_]{1,24}'),
+                  committedTransaction=field(cfg.get('nativeCommittedTx'), r'[0-9a-f]{32}'),
+                  committedRelease=field(cfg.get('nativeCommittedReleaseId'), r'windows-amd64-[0-9.]{1,24}'),
+              )
+              rag_disabled = cfg.get('algorithm', {}).get('RAGDisabled')
+              if isinstance(rag_disabled, bool):
+                  summary['ragDisabled'] = rag_disabled
+              gateway = runpy.run_path('desktop/scripts/smoke-published-upgrade.py')['gateway_api']
+              rows = gateway(state)('system-dependencies/python')
+              summary['components'] = [
+                  {**{key: row[key] for key in ('installed', 'active', 'restartRequired', 'installing')
+                      if isinstance(row.get(key), bool)},
+                   'id': row['id'], 'installedRevision': field(row.get('installedRevision'), r'[0-9a-f]{64}')}
+                  for row in rows if row.get('id') in ('rag', 'cluster')
+              ]
+          except Exception as error:
+              summary['readErrorType'] = type(error).__name__
+          Path('validation/uninstall-evidence/runtime-components.json').write_text(
+              json.dumps(summary, indent=2) + '\n', encoding='utf-8')
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-uninstall-resume-evidence
+          path: validation/uninstall-evidence/
+          if-no-files-found: warn

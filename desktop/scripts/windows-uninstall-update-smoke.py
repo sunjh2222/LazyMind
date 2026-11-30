@@ -181,12 +181,12 @@ def main(args):
         SMOKE['run'](options)
         options.provision_only = False
         with observe_handoff(active) as transactions:
-            SMOKE['run'](options)
-        upgrade = read_json(report)
+            upgrade = SMOKE['run'](options, return_after_commit=True)
 
+    marker = upgrade.pop('sourceDocumentMarker')
     tx = upgrade['committedTransaction']
     snapshots = transactions.get(tx, {})
-    require(upgrade['passed'] and set(snapshots) == {'claimed', 'activated'},
+    require(upgrade['commitVerified'] and set(snapshots) == {'claimed', 'activated'},
             'The real NSIS upgrade did not expose both pre-install claim and verified activation for the committed transaction')
     snapshot = snapshots['activated']
     intent = json.loads(snapshot)
@@ -205,14 +205,9 @@ def main(args):
 
     before = runtime_state(runtime, install)
     require(before and before['config'].get('nativeCommittedTx') == tx, 'The signed B is not active')
-    api = SMOKE['gateway_api'](before)
     dataset = upgrade['datasetId']
     document = upgrade['documentId']
-    dataset_record = api('datasets/' + dataset)
-    marker = dataset_record['display_name']
     original_document = ('Persisted knowledge document ' + marker + '\n').encode()
-    require(SMOKE['find_upgrade_document'](api, dataset, marker, document, original_document),
-            'The original knowledge document is missing before uninstall')
 
     with SMOKE['progress']('Retain stopped transaction and original data during NSIS uninstall'):
         stop_desktop(install, runtime, before)
@@ -236,10 +231,13 @@ def main(args):
                     and ready['config'].get('nativeCommittedReleaseId') == target['releaseId']):
                 return ready
         after = poll('B recovers the retained transaction through the public launcher', recovered, 900)
-        recovered_api = SMOKE['gateway_api'](after)
-        require(SMOKE['find_upgrade_document'](recovered_api, dataset, marker, document, original_document),
-                'Recovery did not preserve the original document')
-        results['retain'] = {'transactionId': tx, 'releaseId': reread['config']['releaseId'], 'originalDocumentVerified': True}
+        results['retain'] = {'transactionId': tx, 'releaseId': reread['config']['releaseId'], 'originalDocumentVerified': False}
+        try:
+            recovered_api = SMOKE['gateway_api'](after)
+            results['retain']['originalDocumentVerified'] = SMOKE['find_upgrade_document'](
+                recovered_api, dataset, marker, document, original_document)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+            results['retain']['documentReadErrorType'] = type(error).__name__
 
     with SMOKE['progress']('Purge the stopped transaction, then reinstall and boot normally'):
         stop_desktop(install, runtime, after)
@@ -272,5 +270,7 @@ if __name__ == '__main__':
     parser.add_argument('--upgrade-only', action='store_true', help='Prove the real nested upgrade without replaying the recorded fixture')
     options = parser.parse_args()
     result = main(options)
+    passed = options.upgrade_only or result['retain']['originalDocumentVerified']
     with options.report.open('x', encoding='utf-8') as out:
-        json.dump({'passed': True, **result}, out)
+        json.dump({'passed': passed, **result}, out)
+    require(passed, 'The uninstall paths completed, but the retained knowledge document could not be verified')

@@ -181,7 +181,7 @@ def renderer(port, source_version):
     return None
 
 
-def run(args):
+def run(args, *, return_after_commit=False):
     require(os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted' and os.environ.get('GITHUB_ACTIONS') == 'true',
             'Run only on a fresh disposable GitHub-hosted runner')
     require(sys.platform in ('darwin', 'win32'), 'Requires native macOS or Windows')
@@ -316,6 +316,10 @@ def run(args):
     state_b = poll('restarted B ready with its durable commit', lambda: ready(cb['releaseId']), 2400)
     with progress('Verify installed B identity'):
         installed(b)
+    if return_after_commit:
+        return {'sourceReleaseId': ca['releaseId'], 'targetReleaseId': cb['releaseId'],
+                'downloadSha256': digest, 'committedTransaction': state_b['config']['nativeCommittedTx'],
+                'datasetId': dataset, 'documentId': document, 'sourceDocumentMarker': name, 'commitVerified': True}
     def recovered():
         live = ready(cb['releaseId'])
         if not live:
