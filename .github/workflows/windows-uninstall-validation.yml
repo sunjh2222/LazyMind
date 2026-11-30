@@ -1,0 +1,417 @@
+name: Validate Windows uninstall transaction handling
+
+on:
+  push:
+    branches: [ci/windows-uninstall-validation]
+    paths:
+      - .github/workflows/windows-uninstall-validation.yml
+      - desktop/electron/patches/app-builder-lib@24.13.3.patch
+
+concurrency:
+  group: windows-policy-validation-v3
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  VALIDATION_BASE_URL: https://modelscope.cn/datasets/sunjh2222/lazymind-updates/resolve/master/updates/windows-policy-validation/v3/
+
+jobs:
+  package:
+    if: github.repository == 'sunjh2222/LazyMind' && github.ref == 'refs/heads/ci/windows-uninstall-validation'
+    name: Package Windows ${{ matrix.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['0.5.405', '0.5.406']
+    runs-on: windows-2025
+    environment: desktop_updates_test
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CI: 'true'
+      MIRROR_PROFILE: intl
+      NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+      GOPROXY: https://proxy.golang.org,direct
+      PIP_INDEX_URL: https://pypi.org/simple
+      UV_DEFAULT_INDEX: https://pypi.org/simple
+      LAZYMIND_RELEASE_BUILD: 'true'
+      LAZYMIND_DESKTOP_DEFER_CLUSTER: 'true'
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          package-manager-cache: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.31'
+          enable-cache: false
+
+      - name: Enable pnpm
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          corepack enable
+          corepack prepare pnpm@10.0.0 --activate
+          pnpm --version
+
+      - name: Configure public validation trust and version
+        id: validation
+        env:
+          VALIDATION_VERSION: ${{ matrix.version }}
+          VALIDATION_TEST_CONFIG: ${{ vars.LAZYMIND_WINDOWS_TEST_UPDATE_CONFIG_JSON }}
+          VALIDATION_KEY_ID: ${{ vars.LAZYMIND_WINDOWS_TEST_UPDATE_POLICY_KEY_ID }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = $env:VALIDATION_VERSION
+          node desktop/scripts/resolve-release-version.mjs --tag "v$version" --package desktop/electron/package.json
+          $env:VALIDATION_CONFIG_PATH = Join-Path $env:RUNNER_TEMP 'validation-update-config.json'
+          @'
+          import { writeFileSync } from 'node:fs';
+
+          const template = JSON.parse(process.env.VALIDATION_TEST_CONFIG || 'null');
+          const base = new URL(process.env.VALIDATION_BASE_URL);
+          const dataset = new URL('../../..', base).href;
+          const oldPolicy = template?.policyURL;
+          if (typeof oldPolicy !== 'string' || !oldPolicy.startsWith(dataset)
+            || !/^updates\/windows-test\/(?:[A-Za-z0-9][A-Za-z0-9._-]*\/)+policy\.json$/.test(oldPolicy.slice(dataset.length))
+            || !Array.isArray(template.allowedOrigins) || !template.allowedOrigins.includes(base.origin)) {
+            throw new Error('Validation requires the existing test signer for the same ModelScope dataset');
+          }
+          const keyId = process.env.VALIDATION_KEY_ID;
+          const publicKey = template.publicKeys?.[keyId];
+          if (!keyId || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(keyId)
+            || typeof publicKey !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(publicKey)) {
+            throw new Error('Missing matching test Ed25519 public key');
+          }
+          const configuration = {
+            trustDomain: 'windows-policy-validation-v3',
+            audience: 'official',
+            channel: 'stable',
+            mode: 'windows-policy',
+            signingIdentity: 'WINDOWS_POLICY_VALIDATION',
+            updaterProtocol: 2,
+            policyURL: new URL('policy.json', base).href,
+            allowedOrigins: template.allowedOrigins,
+            publicKeys: { [keyId]: publicKey },
+          };
+          writeFileSync(process.env.VALIDATION_CONFIG_PATH, JSON.stringify(configuration), { flag: 'wx' });
+          '@ | node --input-type=module -
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Stage the Windows update application
+        id: stage
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:LAZYMIND_DESKTOP_UPDATE_CONFIG = Join-Path $env:RUNNER_TEMP 'validation-update-config.json'
+          $env:LAZYMIND_PYTHON_COMPONENT_BASE_URL = $env:VALIDATION_BASE_URL + 'RAG/'
+          pwsh -NoProfile -NonInteractive -File desktop/scripts/build-windows-x64.ps1 stage-policy-installer
+          $appRoot = (Resolve-Path -LiteralPath 'desktop/dist/win-unpacked').Path
+          "app_root=$appRoot" >> $env:GITHUB_OUTPUT
+
+      - name: Seal the staged application with the test Ed25519 key
+        env:
+          APP_ROOT: ${{ steps.stage.outputs.app_root }}
+          VALIDATION_KEY_ID: ${{ vars.LAZYMIND_WINDOWS_TEST_UPDATE_POLICY_KEY_ID }}
+          WINDOWS_POLICY_UPDATE_PRIVATE_KEY: ${{ secrets.WINDOWS_TEST_UPDATE_POLICY_PRIVATE_KEY }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not $env:WINDOWS_POLICY_UPDATE_PRIVATE_KEY -or -not $env:VALIDATION_KEY_ID) { throw 'Missing the isolated Windows test signer' }
+          node desktop/scripts/windows-policy-release.mjs --app-root "$env:APP_ROOT" --key-id "$env:VALIDATION_KEY_ID"
+
+      - name: Confirm the resolved installer template includes the per-user Windows fix
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import { createRequire } from 'node:module';
+          import { readFileSync } from 'node:fs';
+          import { dirname, join, resolve } from 'node:path';
+
+          const project = createRequire(resolve('desktop/electron/package.json'));
+          const builder = createRequire(project.resolve('electron-builder/package.json'));
+          const manifest = builder.resolve('app-builder-lib/package.json');
+          const version = JSON.parse(readFileSync(manifest, 'utf8')).version;
+          const template = readFileSync(join(dirname(manifest), 'templates/nsis/multiUser.nsh'), 'utf8');
+          const guard = /\$\{IfNot\} \$\{AtLeastWin8\}([\s\S]*?)\$\{EndIf\}/.exec(template)?.[1];
+          if (version !== '24.13.3' || !guard?.includes('SHGetKnownFolderPath') || !guard.includes('System::Store L')) {
+            throw new Error('Expected the fixed per-user installer template in app-builder-lib 24.13.3');
+          }
+          console.log(`Verified the per-user installer template in app-builder-lib ${version}.`);
+          '@ | node --input-type=module -
+
+      - name: Pack sealed NSIS installer and record checksums
+        env:
+          APP_ROOT: ${{ steps.stage.outputs.app_root }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -NonInteractive -File desktop/scripts/build-windows-x64.ps1 pack-policy-installer -Prepackaged "$env:APP_ROOT"
+
+          $installers = @(Get-ChildItem -LiteralPath 'desktop/dist' -File -Filter 'LazyMind-windows-x64-installer-*.exe')
+          if ($installers.Count -ne 1) { throw 'Expected exactly one Windows installer' }
+          $resources = Join-Path $env:APP_ROOT 'resources'
+          & (Join-Path $resources 'runtime/bin/lazymind-update-helper.exe') verify-identity
+          $artifact = 'desktop/dist/package-validation'
+          $installer = $installers[0].FullName
+          node desktop/scripts/prepare-update-release.mjs `
+            --resources "$resources" --package "$installer" --base-url "$env:VALIDATION_BASE_URL" `
+            --minimum-system-version 10.0.19045 --output "$artifact/releases"
+          $artifactRoot = (Resolve-Path -LiteralPath $artifact).Path
+          Get-ChildItem -LiteralPath "$artifact/releases" -File -Recurse | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath($artifactRoot, $_.FullName).Replace('\', '/')
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $relative
+          } | Set-Content -LiteralPath "$artifact/SHA256SUMS.txt" -Encoding ascii
+          @'
+          Windows x64 package for manual testing in a disposable Windows profile or VM.
+          To start the test, install baseline A (0.5.405) from its releases\windows-amd64-0.5.405\package.exe.
+          The Windows uninstall validation uses A and B on this isolated test update channel.
+          After installation, run resources\runtime\bin\lazymind-update-helper.exe verify-identity from the installation directory.
+          The release record includes the public trust configuration. This workflow uploads its output to GitHub Actions artifacts.
+          '@ | Set-Content -LiteralPath "$artifact/README.txt" -Encoding utf8
+
+      - name: Run native transaction and uninstall command regressions
+        if: matrix.version == '0.5.405'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          go -C local/local-runtime-manager test -vet=off ./internal/desktopupdate ./cmd/installer-maintenance -run '^Test(WindowsUninstallPurge|ParseUninstallPurge|TrustedInstallDir)' -count=1 -v
+
+      - name: Keep the embedded maintenance helper for Windows command tests
+        if: matrix.version == '0.5.406'
+        run: |
+          Copy-Item -LiteralPath 'desktop/build/windows-x64/installer-resources/lazymind-installer-maintenance.exe' -Destination 'desktop/dist/package-validation/lazymind-installer-maintenance.exe'
+
+      - name: Collect packaged Python components
+        run: Move-Item -LiteralPath 'desktop/dist/python-components/windows-amd64' -Destination 'desktop/dist/package-validation/python-components'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-validation-${{ matrix.version }}
+          path: desktop/dist/package-validation/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  format:
+    needs: package
+    name: Verify the original index format on Windows
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-validation-0.5.405
+          path: validation/a
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-validation-0.5.406
+          path: validation/b
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.31'
+          enable-cache: false
+      - name: Confirm B reads the unchanged index produced by A
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-project --python 3.11 python desktop/scripts/verify-update-format.py \
+            --source validation/a/releases/windows-amd64-0.5.405 \
+            --target validation/b/releases/windows-amd64-0.5.406 \
+            --source-components-dir validation/a/python-components --target-components-dir validation/b/python-components \
+            --output validation/format-evidence.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-validation-format
+          path: validation/format-evidence.json
+          if-no-files-found: error
+      - name: Capture installer crash and installation state
+        if: failure()
+        shell: pwsh
+        run: |
+          $evidence = New-Item -ItemType Directory -Path 'validation/format-failure' -Force
+          $data = Join-Path $env:LOCALAPPDATA 'LazyMind'
+          $install = Join-Path $env:LOCALAPPDATA 'Programs/LazyMind'
+          $events = @(Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'; Id=1000; StartTime=(Get-Date).AddMinutes(-45)} -ErrorAction SilentlyContinue)
+          $crashes = @(foreach ($event in $events | Select-Object -First 30) {
+            $fields = @{}
+            $xml = [xml]$event.ToXml()
+            foreach ($field in $xml.Event.EventData.Data) { $fields[$field.GetAttribute('Name')] = $field.InnerText }
+            if ($fields.AppName -in @('package.exe', 'LazyMind.exe', 'Uninstall LazyMind.exe')) {
+              @{ timeUtc = $event.TimeCreated.ToUniversalTime().ToString('o'); application = $fields.AppName;
+                 module = $fields.ModuleName; exceptionCode = $fields.ExceptionCode; faultOffset = $fields.FaultingOffset }
+            }
+          })
+          @{ crashes = $crashes; installRootPresent = (Test-Path -LiteralPath $install);
+             nsisLogPresent = (Test-Path -LiteralPath (Join-Path $data 'Logs/installer-nsis.log'));
+             maintenanceLogPresent = (Test-Path -LiteralPath (Join-Path $data 'Logs/desktop/installer-maintenance.log')) } |
+            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence.FullName 'installer-failure.json') -Encoding utf8
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: windows-validation-format-failure
+          path: validation/format-failure/
+          if-no-files-found: warn
+
+  publish:
+    needs: format
+    name: Sign and publish the Windows uninstall test round
+    runs-on: ubuntu-latest
+    environment: desktop_updates_test
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-validation-0.5.405
+          path: validation/a
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-validation-0.5.406
+          path: validation/b
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-validation-format
+          path: validation
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.5'
+          cache-dependency-path: local/local-runtime-manager/go.sum
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.31'
+          enable-cache: false
+      - name: Build the policy verifier and bind the signed artifacts
+        run: |
+          set -euo pipefail
+          go -C local/local-runtime-manager build -o "$RUNNER_TEMP/update-publisher" ./cmd/update-publisher
+          uv run --no-project --python 3.11 python desktop/scripts/publish-windows-package-validation.py prepare \
+            --artifacts validation --evidence validation/format-evidence.json \
+            --validator "$RUNNER_TEMP/update-publisher" --output "$RUNNER_TEMP/validation-plan"
+      - name: Sign and verify the A to B test policy
+        env:
+          UPDATE_PRIVATE_KEY: ${{ secrets.WINDOWS_TEST_UPDATE_POLICY_PRIVATE_KEY }}
+          UPDATE_KEY_ID: ${{ vars.LAZYMIND_WINDOWS_TEST_UPDATE_POLICY_KEY_ID }}
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/validation-plan"
+          if [[ -f "$plan/published-policy.json" ]]; then
+            cp "$plan/published-policy.json" "$plan/policy.json"
+            cp "$plan/config.json" "$plan/policy-config.json"
+          else
+            : "${UPDATE_PRIVATE_KEY:?Missing isolated policy signing key}"
+            : "${UPDATE_KEY_ID:?Missing isolated policy signing key ID}"
+            umask 077
+            key_file="$(mktemp "$RUNNER_TEMP/windows-test-key.XXXXXX")"
+            trap 'rm -f "$key_file"' EXIT
+            printf '%s' "$UPDATE_PRIVATE_KEY" > "$key_file"
+            "$RUNNER_TEMP/update-publisher" sign --records validation --plan "$plan/plan.json" \
+              --key-id "$UPDATE_KEY_ID" --key-file "$key_file" --output "$plan/policy.json" --config-output "$plan/policy-config.json"
+          fi
+          "$RUNNER_TEMP/update-publisher" verify --envelope "$plan/policy.json" --config "$plan/policy-config.json" >/dev/null
+      - name: Publish and verify components, releases and then the policy
+        env:
+          MODELSCOPE_API_TOKEN: ${{ secrets.MODELSCOPE_UPDATE_TOKEN }}
+        run: |
+          set -euo pipefail
+          for asset in components releases; do
+            uv run --no-project --python 3.11 --with modelscope-hub==0.4.6 python desktop/scripts/publish-windows-package-validation.py "publish-${asset}" \
+              --artifacts validation --output "$RUNNER_TEMP/validation-plan" --validator "$RUNNER_TEMP/update-publisher"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-validation-policy
+          path: ${{ runner.temp }}/validation-plan/policy.json
+          if-no-files-found: error
+
+  uninstall:
+    needs: publish
+    name: Validate automatic, retain and clear uninstall paths on Windows
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-validation-0.5.405
+          path: validation/a
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-validation-0.5.406
+          path: validation/b
+      - name: Download the signed fresh-install control from the earlier trust domain
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: '46220243768'
+          artifact-ids: '15294246600'
+          merge-multiple: true
+          path: validation/fresh
+      - name: Verify the pinned v2 fresh-install control
+        shell: pwsh
+        run: |
+          $record = Get-Content -Raw -LiteralPath 'validation/fresh/releases/windows-amd64-0.5.403/release.json' | ConvertFrom-Json
+          if ($record.config.releaseId -cne 'windows-amd64-0.5.403' -or
+              $record.config.trustDomain -cne 'windows-policy-validation-v2' -or
+              $record.release.package.sha256 -cne '7c1b83cfc5d4592152ea443faf72341b8ce7837506b7457733a4cfc84957c7f6' -or
+              $record.release.installedManifest.sha256 -cne '1a44759400376bf403b86394b5545c47bda3db4dd39f4654ff838cb4954bf56c') {
+            throw 'The separate v2 control does not match the exact signed 0.5.403 build'
+          }
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          version: '0.11.31'
+          enable-cache: false
+      - name: Exercise the actual NSIS and installed product entry points
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p validation/uninstall-evidence
+          uv run --no-project --python 3.11 --with websockets==15.0.1 python desktop/scripts/windows-uninstall-update-smoke.py \
+            --source validation/a/releases/windows-amd64-0.5.405 \
+            --target validation/b/releases/windows-amd64-0.5.406 \
+            --fresh validation/fresh/releases/windows-amd64-0.5.403 \
+            --maintenance-helper validation/b/lazymind-installer-maintenance.exe \
+            --report validation/uninstall-evidence/report.json
+      - name: Capture a redacted summary of the active transaction on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          $evidence = New-Item -ItemType Directory -Path 'validation/uninstall-evidence' -Force
+          $active = Join-Path $env:LOCALAPPDATA 'LazyMindUpdater/native-v2/active.json'
+          $summary = [ordered]@{ present = (Test-Path -LiteralPath $active -PathType Leaf) }
+          if ($summary.present) {
+            $summary.sha256 = (Get-FileHash -LiteralPath $active -Algorithm SHA256).Hash.ToLowerInvariant()
+            try {
+              $record = Get-Content -Raw -LiteralPath $active | ConvertFrom-Json -ErrorAction Stop
+              $summary.transactionId = $record.transactionId
+              $summary.phase = $record.phase
+              $summary.sourceReleaseId = $record.sourceReleaseId
+              $summary.targetReleaseId = $record.targetReleaseId
+              $summary.windowsInstallVerified = $record.windowsInstallVerified
+            } catch { $summary.parseFailed = $true }
+          }
+          $summary | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence.FullName 'active-summary.json') -Encoding utf8
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-uninstall-evidence
+          path: validation/uninstall-evidence/
+          if-no-files-found: warn
