@@ -4,6 +4,7 @@ Add algorithm and backend paths for imports.
 """
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +17,27 @@ if _algo not in sys.path:
 _pythonpath = os.environ.get('PYTHONPATH', '').split(os.pathsep)
 if _algo not in _pythonpath:
     os.environ['PYTHONPATH'] = os.pathsep.join([_algo, *filter(None, _pythonpath)])
+
+
+def pytest_addoption(parser):
+    parser.addoption('--algorithm-shard', choices=('chat', 'other'))
+
+
+def pytest_collection_modifyitems(config, items):
+    shard = config.getoption('--algorithm-shard')
+    if shard is None:
+        return
+    chat = Path(__file__).parent / 'chat'
+    selected = []
+    deselected = []
+    for item in items:
+        item_shard = 'chat' if item.path.parent == chat else 'other'
+        if item_shard == shard:
+            selected.append(item)
+        else:
+            deselected.append(item)
+    config.hook.pytest_deselected(items=deselected)
+    items[:] = selected
 
 
 @pytest.fixture(autouse=True)

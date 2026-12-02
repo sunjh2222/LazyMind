@@ -695,13 +695,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-2025]
+        os: [ubuntu-latest, macos-15]
     defaults:
       run:
         shell: bash
     permissions:
       contents: read
-    steps:
+    steps: &algorithm-test-steps
       - uses: actions/checkout@v4
         with:
           submodules: true
@@ -790,30 +790,109 @@ jobs:
         # Git Bash enables Windows backup privileges, bypassing directory ACL tests.
         shell: python
         env:
+          ALGORITHM_SHARD: ${{ matrix.shard }}
           LAZYLLM_INIT_DOC: "1"
           PYTHONUTF8: "1"
         run: |
+          import os
           import subprocess
           import sys
 
-          for arguments in [
-              ['run', '--source=algorithm', '-m', 'pytest', 'tests/algorithm/', '-v', '--durations=50'],
-              ['html', '-d', 'htmlcov-algorithm'],
-              ['xml', '-o', 'coverage-algorithm.xml'],
-          ]:
-              subprocess.run([sys.executable, '-m', 'coverage', *arguments], check=True)
+          args = ['tests/algorithm/', '-v', '--durations=50']
+          if shard := os.environ.get('ALGORITHM_SHARD'):
+              args.extend(['--algorithm-shard', shard])
+              os.environ['COVERAGE_FILE'] = f'coverage-{shard}.dat'
+          subprocess.run([sys.executable, '-m', 'coverage', 'run', '--source=algorithm',
+                          '-m', 'pytest', *args], check=True)
 
-      - name: Upload HTML report
+      - name: Upload Windows shard coverage
+        if: matrix.shard
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-algorithm-${{ matrix.os }}
+          name: algorithm-windows-${{ matrix.shard }}
+          path: coverage-${{ matrix.shard }}.dat
+          if-no-files-found: error
+
+      - &algorithm-reports
+        name: Generate algorithm coverage reports
+        if: ${{ !matrix.shard }}
+        shell: bash
+        run: |
+          coverage html -d htmlcov-algorithm
+          coverage xml -o coverage-algorithm.xml
+
+      - &algorithm-upload-html
+        name: Upload HTML report
+        if: ${{ !matrix.shard }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-algorithm-${{ matrix.os || 'windows-2025' }}
           path: htmlcov-algorithm
 
-      - name: Check total coverage ≥10%
+      - &algorithm-total-coverage
+        name: Check total coverage ≥10%
+        if: ${{ !matrix.shard }}
+        shell: bash
         run: coverage report --include=algorithm/* --fail-under=10
 
-      - name: Check incremental coverage ≥0%
+      - &algorithm-incremental-coverage
+        name: Check incremental coverage ≥0%
+        if: ${{ !matrix.shard }}
+        shell: bash
         run: diff-cover coverage-algorithm.xml --compare-branch=origin/main --fail-under=0
+
+  test-algorithm-windows-shards:
+    needs: [lint, doc_check]
+    name: Test algorithm (windows-2025, ${{ matrix.shard }})
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [chat, other]
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+    steps: *algorithm-test-steps
+
+  test-algorithm-windows:
+    needs: test-algorithm-windows-shards
+    if: ${{ always() }}
+    name: Test algorithm (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Require both Windows shards to pass
+        shell: bash
+        env:
+          SHARDS_RESULT: ${{ needs.test-algorithm-windows-shards.result }}
+        run: test "$SHARDS_RESULT" = success
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install coverage tools
+        run: python -m pip install coverage diff-cover
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: algorithm-windows-*
+          merge-multiple: true
+          path: shard-coverage
+      - name: Combine both Windows coverage files
+        run: python -m coverage combine shard-coverage/coverage-chat.dat shard-coverage/coverage-other.dat
+      - *algorithm-reports
+      - *algorithm-upload-html
+      - *algorithm-total-coverage
+      - *algorithm-incremental-coverage
+
   test-channel-gateway:
     name: Test channel gateway (${{ matrix.driver }})
     needs: [lint, doc_check]
