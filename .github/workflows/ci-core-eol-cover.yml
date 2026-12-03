@@ -374,6 +374,12 @@ jobs:
 
           Get-ChildItem -LiteralPath $publishDir | Format-Table Name, Length
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: core-eol-verification-only-installer
+          path: ${{ steps.package.outputs.installer_path }}
+          archive: false
+          retention-days: 1
       - uses: actions/download-artifact@v8
         with:
           name: LazyMind-windows-x64-installer-0.0.51-d8f63182.exe

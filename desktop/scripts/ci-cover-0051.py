@@ -60,7 +60,12 @@ def run(old, candidate, candidate_sha, version):
 
     print("Verifying the installed 0.0.51 and preparing a representative database", flush=True)
     version_is("0.0.51")
+    subprocess.run(["node", "desktop/scripts/packaged-app-smoke.mjs", "--app", str(app),
+                    "--runtime-root", str(root), "--platform", "win32", "--timeout-ms", "600000"],
+                   check=True, timeout=900)
     s = state()
+    require(s["overallStatus"] == "stopped" and not s["config"].get("maintenanceMode"),
+            "Expected a normally started and stopped 0.0.51 before seeding data")
     core = Path(s["config"]["updateStorage"]["databases"]["core"]).resolve(strict=True)
     require(core.is_relative_to(root.resolve()) and core.name == "core.db", "Refusing unexpected test DB path")
     tag = uuid.uuid4().hex
@@ -71,6 +76,11 @@ def run(old, candidate, candidate_sha, version):
         # Produce the reported mixed layout only in this freshly installed disposable database.
         db.execute("PRAGMA writable_schema=ON")
         db.execute("UPDATE sqlite_schema SET sql=replace(sql,char(13)||char(10),char(10)) WHERE instr(sql,char(13)||char(10))>0")
+        db.execute("PRAGMA writable_schema=OFF")
+        db.commit()
+    require(measure() == PROFILE, "Released updater did not recognize the canonical LF control")
+    with closing(sqlite3.connect(core, timeout=30)) as db:
+        db.execute("PRAGMA writable_schema=ON")
         db.execute("""UPDATE sqlite_schema SET sql=replace(sql,char(10),char(13)||char(10))
                       WHERE rowid IN (SELECT rowid FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'
                       AND instr(sql,char(10))>0 ORDER BY type,name LIMIT 168)""")
@@ -96,14 +106,14 @@ def run(old, candidate, candidate_sha, version):
     version_is(version)
     current = Path(state()["config"]["updateStorage"]["databases"]["core"]).resolve(strict=True)
     require(current == core and snapshot(current) == before, "Original schema, history or data path changed")
-    require(measure() == PROFILE, "Installed candidate rejected the preserved mixed database")
     smoke = runpy.run_path("desktop/scripts/smoke-published-upgrade.py")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     subprocess.Popen([str(app), "--remote-debugging-address=127.0.0.1",
                       "--remote-debugging-port=" + str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    smoke["poll"]("upgraded runtime ready", lambda: state()["overallStatus"] == "ready", 900)
+    smoke["poll"]("upgraded runtime ready", lambda: state()["overallStatus"] == "ready" and not state()["config"].get("maintenanceMode"), 900)
+    require(measure() == PROFILE, "Installed candidate rejected the preserved mixed database")
     with smoke["poll"]("upgraded renderer", lambda: smoke["renderer"](port, version)) as ws:
         decision = smoke["evaluate"](ws, "window.lazymindDesktop.updateCheck()", 180)
     require(decision["currentVersion"] == version and decision["phase"] in ("up_to_date", "available"),
