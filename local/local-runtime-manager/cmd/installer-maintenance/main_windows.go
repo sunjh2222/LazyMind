@@ -112,14 +112,6 @@ func main() {
 			err = verifyUninstalled()
 		}
 		if err != nil {
-			var windowsError windows.Errno
-			if errors.As(err, &windowsError) {
-				fatalf("%v (Win32 error %d: %v)", err, uint32(windowsError), windowsError)
-			}
-			var failure *desktopupdate.Failure
-			if errors.As(err, &failure) && failure.Cause != nil {
-				fatalf("%v: %v", err, failure.Cause)
-			}
 			fatalf("%v", err)
 		}
 		return
