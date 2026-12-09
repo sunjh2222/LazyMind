@@ -1,0 +1,156 @@
+name: Temporary Windows uninstall 84 diagnosis
+
+on:
+  push:
+    branches: [ci/windows-uninstall-84-diagnostics]
+    paths:
+      - .github/workflows/temporary-windows-uninstall-84.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  diagnose:
+    runs-on: windows-2025
+    timeout-minutes: 13
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: local/local-runtime-manager/go.mod
+          cache: false
+
+      - name: Build only the maintenance helper
+        working-directory: local/local-runtime-manager
+        run: |
+          $probeDir = Join-Path $env:RUNNER_TEMP 'uninstall-84-probe'
+          New-Item -ItemType Directory -Path $probeDir | Out-Null
+          go build -o (Join-Path $probeDir 'maintenance.exe') ./cmd/installer-maintenance
+          if ($LASTEXITCODE -ne 0) { throw 'Maintenance helper build failed' }
+          "UNINSTALL_PROBE_DIR=$probeDir" | Add-Content $env:GITHUB_ENV
+
+      - name: Download the original run 84 installer
+        uses: actions/download-artifact@v8
+        with:
+          name: LazyMind-windows-x64-installer-0.5.84-dee7b3a1.exe
+          run-id: '48249416286'
+          github-token: ${{ github.token }}
+          path: installer-under-test
+
+      - name: Install the same build on a dedicated NTFS volume
+        id: install
+        run: |
+          $package = Get-Item -LiteralPath 'installer-under-test/LazyMind-windows-x64-installer-0.5.84-dee7b3a1.exe'
+          $expected = '19519185b228f230b8ff096d92dcc8b2e6f55f9a57e4866cf7383e018bbee5d0'
+          $hash = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash
+          if ($hash -ne $expected) { throw "Unexpected installer SHA-256 $hash" }
+          . ./desktop/scripts/windows-installer-image-file.ps1
+          . ./desktop/scripts/windows-installer-volume.ps1
+          $volumeRun = "D:\lm-volume-$([guid]::NewGuid().ToString('N'))"
+          "LAZYMIND_TEST_VOLUME_RUN_DIRECTORY=$volumeRun" | Add-Content $env:GITHUB_ENV
+          $root = (Initialize-WindowsInstallerSmokeVolume -RunDirectory $volumeRun -UseDedicatedVolume).StorageRoot
+          "LAZYMIND_TEST_STORAGE_ROOT=$root" | Add-Content $env:GITHUB_ENV
+          $install = Start-Process -FilePath $package.FullName -ArgumentList "/S --full-install /D=$root" -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "Original installer exited $($install.ExitCode)" }
+          $data = (Get-ItemProperty -LiteralPath 'HKCU:\Software\LazyMind\DesktopStorage').DataRoot
+          if ($data -ne (Join-Path $root 'Data') -or -not (Test-Path -LiteralPath (Join-Path $root 'App\LazyMind.exe'))) {
+            throw 'Installer did not register and populate the dedicated NTFS volume.'
+          }
+          "Installed original artifact to $root"
+
+      - name: Reproduce the packaged app startup from run 84
+        id: smoke
+        continue-on-error: true
+        run: |
+          $env:ELECTRON_RUN_AS_NODE = '1'
+          node desktop/scripts/packaged-app-smoke.mjs `
+            --app (Join-Path $env:LAZYMIND_TEST_STORAGE_ROOT 'App\LazyMind.exe') `
+            --runtime-root (Join-Path $env:LAZYMIND_TEST_STORAGE_ROOT 'Data') `
+            --platform win32 --timeout-ms 300000
+          if ($LASTEXITCODE -ne 0) { throw "Startup smoke exited $LASTEXITCODE" }
+
+      - name: Reproduce the uninstall and print the failing helper stage
+        if: always() && steps.install.outcome == 'success'
+        env:
+          STARTUP_SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $app = Join-Path $env:LAZYMIND_TEST_STORAGE_ROOT 'App'
+          $launcher = Join-Path $app 'LazyMind.exe'
+          $uninstaller = Join-Path $app 'Uninstall LazyMind.exe'
+          $updater = Join-Path $env:LOCALAPPDATA 'LazyMindUpdater'
+          $probe = $env:UNINSTALL_PROBE_DIR
+          $child = Join-Path $probe 'uninstall-direct.exe'
+          Copy-Item -LiteralPath $uninstaller -Destination $child
+          $result = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
+          "Startup smoke outcome: $env:STARTUP_SMOKE_OUTCOME"
+          "Original uninstaller: exit=$($result.ExitCode), appExists=$(Test-Path -LiteralPath $launcher)"
+          if (-not (Test-Path -LiteralPath $launcher)) {
+            "Updater directory remains: $(Test-Path -LiteralPath $updater)"
+            if ($result.ExitCode -ne 0 -or (Test-Path -LiteralPath $updater)) {
+              throw 'Original uninstall did not complete cleanly.'
+            }
+            $expectedData = Join-Path $env:LAZYMIND_TEST_STORAGE_ROOT 'Data'
+            $retainedData = (Get-ItemProperty -LiteralPath 'HKCU:\Software\LazyMind\DesktopStorage').DataRoot
+            if ($retainedData -ne $expectedData -or -not (Test-Path -LiteralPath $expectedData -PathType Container)) {
+              throw 'Original default uninstall did not preserve the registered Data directory.'
+            }
+            if ($env:STARTUP_SMOKE_OUTCOME -ne 'success') {
+              throw 'Uninstall completed after startup smoke failed. This did not recreate the run 84 startup condition.'
+            }
+            'Run 84 failure did not reproduce.'
+            return
+          }
+
+          foreach ($relative in @('.', 'native-v2', 'native-v2\state.lock', 'native-v2\active.json', 'native-v2\windows-delta-switch')) {
+            $item = Join-Path $updater $relative
+            if (Test-Path -LiteralPath $item) {
+              $acl = Get-Acl -LiteralPath $item -ErrorAction Continue
+              "Updater $relative owner=$($acl.Owner) present"
+            } else {
+              "Updater $relative absent"
+            }
+          }
+          whoami /user
+          $pending = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\LazyMind\DesktopUninstallRecovery' -Name Pending -ErrorAction SilentlyContinue
+          $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\412e5ec7-d7ee-55e2-b3e8-1ea8840a484e'
+          "Original attempt left a pending uninstall: $([bool]$pending)"
+          "Original uninstall registration remains: $(Test-Path -LiteralPath $uninstallKey)"
+
+          Push-Location -LiteralPath $probe
+          try {
+            $helper = Join-Path $probe 'maintenance.exe'
+            $layout = Join-Path $probe 'layout.ini'
+            & $helper plan-uninstall --install-dir $app --output $layout
+            $planExit = $LASTEXITCODE
+            "Maintenance plan-uninstall exit=$planExit"
+
+            $direct = Start-Process -FilePath $child -WorkingDirectory $probe -ArgumentList "/S _?=$app" -PassThru -Wait
+            $appRemains = Test-Path -LiteralPath $launcher
+            "Direct NSIS child: exit=$($direct.ExitCode), appExists=$appRemains"
+            if ($planExit -eq 0 -and $appRemains) {
+              & $helper remove-program --install-dir $app --output $layout
+              "Maintenance remove-program exit=$LASTEXITCODE"
+            }
+          } finally {
+            Pop-Location
+          }
+          if ($env:STARTUP_SMOKE_OUTCOME -ne 'success') {
+            throw 'The uninstall left the App after startup smoke failed. See the child and maintenance results above.'
+          }
+          throw 'Run 84 uninstall reproduced. See the child and maintenance results above.'
+
+      - name: Clean the dedicated test volume
+        if: always() && env.LAZYMIND_TEST_VOLUME_RUN_DIRECTORY != ''
+        run: |
+          . ./desktop/scripts/windows-installer-image-file.ps1
+          . ./desktop/scripts/windows-installer-volume.ps1
+          Clear-WindowsInstallerSmokeVolume -RunDirectory $env:LAZYMIND_TEST_VOLUME_RUN_DIRECTORY
