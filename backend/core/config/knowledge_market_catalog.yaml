@@ -289,6 +289,7 @@ knowledge_market_items:
     icon: 📑
     domain: 工业
     tags: [评测集, OCR, 表格理解, 中文]
+    prebuilt_release_url: https://modelscope.cn/datasets/sunjh2222/lazymind-knowledge-market-corpus/resolve/master/induocrbench/latest.json
     package_url: https://huggingface.co/datasets/qihoo360/InduOCRBench/resolve/main/ocr_data/md.zip
     package_revision: main
     online_access_url: https://huggingface.co/datasets/qihoo360/InduOCRBench
@@ -443,6 +444,7 @@ knowledge_market_items:
     icon: 🧪
     domain: 科研
     tags: [评测集, 论文, RAG, 英文]
+    prebuilt_release_url: https://modelscope.cn/datasets/sunjh2222/lazymind-knowledge-market-corpus/resolve/master/uda-qa-paper-docs/latest.json
     package_url: https://huggingface.co/datasets/qinchuanhui/UDA-QA/resolve/main/src_doc_files/paper_docs.zip
     package_revision: main
     online_access_url: https://huggingface.co/datasets/qinchuanhui/UDA-QA
@@ -503,6 +505,7 @@ knowledge_market_items:
     icon: 📄
     domain: 科研
     tags: [评测集, 虚构文档, RAG, 英文]
+    prebuilt_release_url: https://modelscope.cn/datasets/sunjh2222/lazymind-knowledge-market-corpus/resolve/master/repliqa/latest.json
     package_url: https://huggingface.co/datasets/ServiceNow/repliqa.git
     package_revision: main
     online_access_url: https://huggingface.co/datasets/ServiceNow/repliqa
